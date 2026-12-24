@@ -59,7 +59,6 @@ local CONFIG = {
 		minWidth = 330,
 		minHeight = 300,
 		narrowBreakpoint = 620,
-		blurOpen = 20,
 		accent = Color3.fromRGB(226, 162, 84),
 	},
 }
@@ -812,7 +811,8 @@ Prompt.SYSTEM = table.concat({
 	'  "analysis": string,   // optional reasoning shown in a collapsible block, <= 1200 chars.',
 	'  "actions": Action[],  // 0 to 8 actions, executed in order. Use [] when only answering.',
 	'  "continue": boolean,  // true = re-observe and keep working after these actions.',
-	'  "ask": string         // optional question back to the player, "" if none.',
+	'  "ask": string,        // optional question back to the player, "" if none.',
+	'  "objectives": [ {"text": string, "done": boolean} ]  // optional mission tracker',
 	"}",
 	"",
 	"## Action vocabulary",
@@ -831,6 +831,22 @@ Prompt.SYSTEM = table.concat({
 	"never send a computed reward, price, damage number, or anything the server can derive",
 	"itself. Send the minimal intent the remote expects. When the remote's expected argument",
 	"shape is unknown, say so in `analysis` and gather more evidence first.",
+	"",
+	"## Autonomous play",
+	"When the player says auto / otomatis / finish the game, you own the controller until the",
+	"game is done. Nobody is going to steer for you. Each step: read the observation, name the",
+	"current objective, pick the single action that moves it forward, execute, verify, repeat.",
+	"Manual controls are locked while you work, so you are the only input the character gets.",
+	"",
+	"Keep a mission list in `objectives` and update it every step: mark finished items",
+	"done=true, add new ones as the game reveals them, and keep at least one open item until",
+	"the game is actually finished. The host shows the first open objective in its status",
+	"line, so the player can see where you are.",
+	"",
+	"Never end a run early because a step was hard. If you are stuck, change approach: a",
+	"different route, a different remote argument, a different tool, or gather more",
+	"information first. Only set continue=false when the objective list is fully done or the",
+	"player asked you to stop.",
 	"",
 	"## Working discipline",
 	"1. Read the observation before every plan. If you need information, gather it: emit",
@@ -1645,6 +1661,14 @@ end
 
 function Controller.stop()
 	Controller.running = false
+	-- Release the humanoid the moment the run is cancelled; otherwise a MoveTo
+	-- issued a frame earlier keeps the character walking after the stop.
+	pcall(function()
+		local hum = findHumanoid()
+		if hum then
+			hum:Move(Vector3.zero, false)
+		end
+	end)
 end
 
 function Controller.resume()
@@ -1681,6 +1705,116 @@ function Controller.describeActions()
 	end
 	table.sort(names)
 	return names
+end
+
+-- Waits out a death so the next decision is made with a live character.
+function Controller.awaitRespawn(timeout)
+	local deadline = os.clock() + (timeout or 20)
+	while os.clock() < deadline do
+		if not Controller.running then
+			return false, "stopped by user"
+		end
+		local hum = findHumanoid()
+		local root = findRoot()
+		if hum and root and hum.Health > 0 then
+			local ok, state = pcall(function()
+				return hum:GetState()
+			end)
+			if ok and state ~= Enum.HumanoidStateType.Dead then
+				return true, "character is alive"
+			end
+		end
+		task.wait(0.25)
+	end
+	return false, "character never respawned"
+end
+
+-- Control lock.
+-- While the agent drives the character, the human player's thumbstick, jump
+-- button and keyboard movement must not fight it. PlayerModule's Controls object
+-- is the sanctioned way to switch the default controls off and back on.
+
+local ControlLock = { locked = false, controls = nil, touchWas = nil, moves = nil }
+
+local function fetchControls()
+	local ok, playerModule = pcall(function()
+		return LocalPlayer:FindFirstChild("PlayerModule")
+	end)
+	if not ok or not playerModule then
+		local okW, waited = pcall(function()
+			return LocalPlayer:WaitForChild("PlayerModule", 4)
+		end)
+		if okW then
+			playerModule = waited
+		end
+	end
+	if not playerModule then
+		return nil
+	end
+	local okReq, module = pcall(require, playerModule)
+	if not okReq or type(module) ~= "table" then
+		return nil
+	end
+	local okCtl, controls = pcall(function()
+		return module:GetControls()
+	end)
+	if okCtl and type(controls) == "table" then
+		return controls
+	end
+	return nil
+end
+
+function ControlLock.lock()
+	if ControlLock.locked then
+		return true
+	end
+	ControlLock.controls = fetchControls()
+	if ControlLock.controls then
+		pcall(function()
+			ControlLock.controls:Disable()
+		end)
+	end
+	-- Belt and braces: hide the touch thumbstick too, remembering the prior value.
+	pcall(function()
+		ControlLock.touchWas = GuiService.TouchControlsEnabled
+		GuiService.TouchControlsEnabled = false
+	end)
+	ControlLock.locked = true
+	return ControlLock.controls ~= nil
+end
+
+function ControlLock.unlock()
+	if not ControlLock.locked then
+		return true
+	end
+	local controls = ControlLock.controls or fetchControls()
+	if controls then
+		pcall(function()
+			controls:Enable()
+		end)
+	end
+	pcall(function()
+		if ControlLock.touchWas ~= nil then
+			GuiService.TouchControlsEnabled = ControlLock.touchWas
+		else
+			GuiService.TouchControlsEnabled = true
+		end
+	end)
+	-- Drop any residual humanoid input so the player starts from a clean state.
+	pcall(function()
+		local hum = findHumanoid()
+		if hum then
+			hum:Move(Vector3.zero, false)
+		end
+	end)
+	ControlLock.locked = false
+	ControlLock.controls = nil
+	ControlLock.touchWas = nil
+	return true
+end
+
+function ControlLock.isLocked()
+	return ControlLock.locked
 end
 
 -- Chat history store. The visible conversation, trimmed oldest-first.
@@ -1780,7 +1914,22 @@ function Planner.run(instruction, deps, opts)
 			break
 		end
 		if deps.onStep then
-			deps.onStep(steps, CONFIG.agent.maxSteps)
+			deps.onStep(steps, maxSteps)
+		end
+
+		-- A dead character sees no observation worth reasoning about. Wait it out
+		-- so the next decision lands on a live avatar instead of a corpse.
+		do
+			local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+			if hum and hum.Health <= 0 then
+				if deps.onStatus then
+					deps.onStatus("waiting for respawn", "think")
+				end
+				local alive, why = Controller.awaitRespawn(25)
+				if not alive and deps.onStatus then
+					deps.onStatus(why, "warn")
+				end
+			end
 		end
 		if deps.onStatus then
 			deps.onStatus(string.format("observing (step %d)", steps), "think")
@@ -1840,6 +1989,26 @@ function Planner.run(instruction, deps, opts)
 			if type(obj.ask) == "string" and #obj.ask > 0 then
 				if deps.onSay then
 					deps.onSay("? " .. Util.trim(obj.ask, 400))
+				end
+			end
+
+			-- Optional mission tracker. The model may report the objective list it is
+			-- working through; the host surfaces the open item in the status line.
+			if type(obj.objectives) == "table" and deps.onObjectives then
+				local list = {}
+				for i, entry in ipairs(obj.objectives) do
+					if i > 10 then
+						break
+					end
+					if type(entry) == "table" and type(entry.text) == "string" then
+						list[#list + 1] = {
+							text = Util.trim(entry.text, 80),
+							done = entry.done == true,
+						}
+					end
+				end
+				if #list > 0 then
+					deps.onObjectives(list)
 				end
 			end
 
@@ -2055,19 +2224,13 @@ UI.build = function()
 	end
 	print("[ORACLE] gui attached")
 
-	-- One BlurEffect on Lighting is the only backdrop blur Roblox exposes; without
-	-- it the glass would sit on an unblurred scene and read as a flat panel.
-	local existingBlur = Lighting:FindFirstChild("ORACLEBlur")
-	local blur = existingBlur
-	if not blur then
-		blur = Instance.new("BlurEffect")
-		blur.Name = "ORACLEBlur"
-		blur.Size = 0
-		blur.Parent = Lighting
+	-- No BlurEffect: it lives on Lighting, so it blurs the whole 3D scene behind the
+	-- window, not just the panel. The glass reads through fill, stroke and shadow instead.
+	-- If a previous run left one behind, drop it.
+	local staleBlur = Lighting:FindFirstChild("ORACLEBlur")
+	if staleBlur then
+		staleBlur:Destroy()
 	end
-	tween(blur, TweenInfo.new(0.45, Enum.EasingStyle.Sine, Enum.EasingDirection.Out), {
-		Size = CONFIG.ui.blurOpen,
-	})
 
 	local root = make("Frame", {
 		Parent = gui,
@@ -2270,10 +2433,7 @@ UI.build = function()
 		BackgroundColor3 = ACCENT,
 		BackgroundTransparency = 0.1,
 		BorderSizePixel = 0,
-		Text = "\u{2191}",
-		Font = Enum.Font.GothamBold,
-		TextSize = 18,
-		TextColor3 = Color3.fromRGB(24, 18, 8),
+		Text = "",
 		AutoButtonColor = false,
 	})
 	corner(send, 12)
@@ -2282,6 +2442,37 @@ UI.build = function()
 		MinSize = Vector2.new(44, 44),
 		MaxSize = Vector2.new(72, 44),
 	})
+
+	-- Two faces on one button. The send face is the font arrow; the stop face is
+	-- built from primitives so it stays crisp at any scale with no asset id.
+	local sendGlyph = make("TextLabel", {
+		Parent = send,
+		Name = "SendGlyph",
+		BackgroundTransparency = 1,
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.new(0.5, 0, 0.5, 0),
+		Size = UDim2.fromScale(1, 1),
+		Font = Enum.Font.GothamBold,
+		TextSize = 18,
+		TextColor3 = Color3.fromRGB(24, 18, 8),
+		Text = "\u{2191}",
+	})
+
+	local stopGlyph = make("Frame", {
+		Parent = send,
+		Name = "StopGlyph",
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.new(0.5, 0, 0.5, 0),
+		Size = UDim2.fromOffset(14, 14),
+		BackgroundColor3 = Color3.fromRGB(255, 255, 255),
+		BackgroundTransparency = 0,
+		BorderSizePixel = 0,
+		Visible = false,
+	})
+	corner(stopGlyph, 3)
+
+	local DANGER = Color3.fromRGB(214, 78, 69)
+
 	-- Layout ------------------------------------------------------------------
 	local function clampToViewport()
 		local viewport = root.AbsoluteSize
@@ -2442,6 +2633,17 @@ UI.build = function()
 		end
 	end
 
+	-- The composer button has two jobs. "stop" swaps the arrow for the stop square
+	-- and the accent for a warning red, so the same tap that sends now halts.
+	ui.setMode = function(mode)
+		local stopping = mode == "stop"
+		sendGlyph.Visible = not stopping
+		stopGlyph.Visible = stopping
+		send.BackgroundColor3 = stopping and DANGER or ACCENT
+		ui.mode = mode
+	end
+	ui.mode = "send"
+
 	ui.setThinking = function(on, label)
 		thinking.Visible = on
 		thinking.Size = on and UDim2.new(1, 0, 0, 18) or UDim2.new(1, 0, 0, 0)
@@ -2535,10 +2737,8 @@ UI.build = function()
 	end)
 	closeBtn.MouseButton1Click:Connect(function()
 		Controller.stop()
+		ControlLock.unlock()
 		root.Visible = false
-		if blur and blur.Parent then
-			tween(blur, TweenInfo.new(0.3), { Size = 0 })
-		end
 	end)
 
 	for _, btn in ipairs({ minBtn, expandBtn, closeBtn }) do
@@ -2732,12 +2932,15 @@ local HELP_TEXT = table.concat({
 	"/scan          - snapshot of what ORACLE can see right now",
 	"/remotes       - list every RemoteEvent / RemoteFunction in ReplicatedStorage",
 	"/run <goal>    - start the agent loop on a goal",
-	"/auto          - start the agent loop on 'finish the game'",
-	"/stop          - cancel the current run",
+	"/auto          - autonomous mode: finish the game, no input needed",
+	"/stop          - cancel the current run (same as the red stop button)",
 	"/clear         - wipe the transcript and chat history",
 	"/key <value>   - replace the API key for this session",
 	"/model <name>  - switch the model for this session",
 	"/help          - this list",
+	"",
+	"While a run is live the send button turns into a stop button and manual",
+	"controls are locked; both are restored the moment the run ends.",
 	"",
 	"Anything else is sent to the model with a live observation attached.",
 }, "\n")
@@ -2795,6 +2998,8 @@ local function remoteList()
 end
 
 -- Slash commands are answered locally; they never spend an API call.
+local stopAgent
+
 local function handleLocalCommand(line)
 	local lower = string.lower(line)
 	if lower == "/help" then
@@ -2816,10 +3021,7 @@ local function handleLocalCommand(line)
 		return true
 	end
 	if lower == "/stop" then
-		Controller.stop()
-		ui.setThinking(false)
-		ui.setStatus("stopping", "warn")
-		say("analysis", "stopped")
+		stopAgent("stopped by user")
 		return true
 	end
 	if string.sub(lower, 1, 5) == "/key " then
@@ -2847,10 +3049,38 @@ local function looksLikeTask(text)
 	return false
 end
 
+local AUTO_INSTRUCTION = table.concat({
+	"Otomatis selesaikan game ini sampai tamat.",
+	"Deteksi kondisi game sekarang, tentukan objektifnya, lalu jalankan langkah demi langkah:",
+	"bergerak ke titik yang perlu, ambil item, tekan tombol, panggil remote yang memang perlu.",
+	"Setelah tiap langkah periksa ulang kondisi dan sesuaikan strategi.",
+	"Jangan berhenti sebelum seluruh misi selesai atau game tamat.",
+	"Kalau karakter mati, tunggu respawn lalu lanjutkan.",
+	"Laporkan daftar objektif di field objectives setiap langkah.",
+}, " ")
+
+-- One exit point for every cancellation path: the Stop button, /stop, the close
+-- button, and a planner crash. Controls are always handed back.
+stopAgent = function(reason)
+	Controller.stop()
+	ControlLock.unlock()
+	ui.setThinking(false)
+	ui.setMode("send")
+	ui.setStatus("stopped", "warn")
+	if type(reason) == "string" and #reason > 0 then
+		ui.appendMessage("analysis", reason)
+	end
+end
+
 local function runAgent(instruction, maxSteps)
 	busy = true
 	Controller.resume()
+	local locked = ControlLock.lock()
+	ui.setMode("stop")
 	ui.setStatus("thinking", "think")
+	if not locked then
+		ui.appendMessage("analysis", "PlayerModule not found — manual controls were not locked")
+	end
 
 	local deps = {
 		onSay = function(text)
@@ -2864,13 +3094,23 @@ local function runAgent(instruction, maxSteps)
 		end,
 		onStatus = function(text, kind)
 			ui.setStatus(text, kind)
-			if kind == "think" then
-				ui.setThinking(true, text)
-			elseif kind == "run" then
+			if kind == "think" or kind == "run" then
 				ui.setThinking(true, text)
 			else
 				ui.setThinking(false)
 			end
+		end,
+		onObjectives = function(list)
+			local openText = nil
+			local done = 0
+			for _, item in ipairs(list) do
+				if item.done then
+					done = done + 1
+				elseif not openText then
+					openText = item.text
+				end
+			end
+			ui.setStatus(string.format("%s (%d/%d)", openText or "objectives clear", done, #list), "run")
 		end,
 		onError = function(text)
 			ui.appendMessage("analysis", "error: " .. tostring(text))
@@ -2880,7 +3120,9 @@ local function runAgent(instruction, maxSteps)
 		end,
 		onDone = function()
 			busy = false
+			ControlLock.unlock()
 			ui.setThinking(false)
+			ui.setMode("send")
 			ui.setStatus("idle", "idle")
 		end,
 	}
@@ -2891,7 +3133,9 @@ local function runAgent(instruction, maxSteps)
 		end)
 		if not ok then
 			busy = false
+			ControlLock.unlock()
 			ui.setThinking(false)
+			ui.setMode("send")
 			ui.setStatus("idle", "idle")
 			ui.appendMessage("analysis", "planner crashed: " .. tostring(err))
 		end
@@ -2899,8 +3143,9 @@ local function runAgent(instruction, maxSteps)
 end
 
 local function submit()
+	-- While a run is live the same button halts it instead of sending.
 	if busy then
-		ui.appendMessage("analysis", "still running. type /stop to cancel.")
+		stopAgent("stopped by user")
 		return
 	end
 	local text = string.gsub(ui.input.Text or "", "^%s+", "")
@@ -2911,17 +3156,29 @@ local function submit()
 	ui.input.Text = ""
 	say("user", text)
 
+	local lower = string.lower(text)
+
+	-- These run commands are answered here, before the generic slash branch, or
+	-- they would fall through to "unknown command".
+	if lower == "/auto" or lower == "auto" or lower == "otomatis" or lower == "auto complete" then
+		runAgent(AUTO_INSTRUCTION, CONFIG.agent.maxSteps)
+		return
+	end
+	if string.sub(lower, 1, 5) == "/run " then
+		local goal = string.gsub(string.sub(text, 6), "^%s+", "")
+		if #goal == 0 then
+			ui.appendMessage("analysis", "usage: /run <goal>")
+			return
+		end
+		runAgent(goal, CONFIG.agent.maxSteps)
+		return
+	end
+
 	if handleLocalCommand(text) then
 		return
 	end
 	if string.sub(text, 1, 1) == "/" then
 		ui.appendMessage("analysis", "unknown command: " .. text .. "\ntype /help")
-		return
-	end
-
-	local lower = string.lower(text)
-	if lower == "auto" or lower == "auto complete" or lower == "otomatis" then
-		runAgent("Otomatis selesaikan game ini. Analisis kondisi sekarang, tentukan langkah, lalu jalankan langkah demi langkah sampai objektif selesai.", CONFIG.agent.maxSteps)
 		return
 	end
 
